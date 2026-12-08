@@ -1,0 +1,763 @@
+---
+title: "Dimensionality Reduction: PCA, t-SNE, UMAP, Diffusion Maps and MDS"
+author: "George Papadopoulos"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+header-includes:
+  - \usepackage{unicode-math}
+  - \setmainfont{Asana Math}
+  - \setmathfont{Asana Math}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 5, fig.align = "center")
+
+has_ggplot <- requireNamespace("ggplot2", quietly = TRUE)
+has_Rtsne  <- requireNamespace("Rtsne",   quietly = TRUE)
+has_umap   <- requireNamespace("umap",    quietly = TRUE)
+has_MASS   <- requireNamespace("MASS",    quietly = TRUE)
+
+if (has_ggplot) library(ggplot2)
+
+set.seed(42)
+
+# Shared real dataset: iris, standardised
+X       <- as.matrix(iris[, 1:4])
+species <- iris$Species
+X_std   <- scale(X)
+```
+
+# Overview
+
+Dimensionality reduction maps high-dimensional data into a low-dimensional space, usually two or three dimensions, so
+that structure can be seen and analysed. The five methods in this document make different trade-offs. **PCA** is
+linear and keeps global variance. **t-SNE** and **UMAP** are nonlinear and focus on local neighbourhoods. **Diffusion
+maps** are spectral methods that preserve connectivity along a manifold. **MDS** preserves pairwise distances.
+
+The comparison below summarises the methods before we work through each one.
+
+| Method | Type | What it preserves | Deterministic? | Key parameter | Main cost |
+|------------|------------|------------|------------|------------|------------|
+| PCA | Linear | Directions of maximum variance | Yes | Number of components $k$ | Cheap; $O(np^2 + p^3)$ |
+| t-SNE | Nonlinear | Local neighbourhoods | No (random init) | Perplexity (5–50) | Slow on large $n$; $O(n^2)$ |
+| UMAP | Nonlinear| Local structure, some global layout|Mostly (seeded)|`n_neighbors`, `min_dist` |Fast; scales well |
+| Diffusion maps|Nonlinear spectral|Diffusion distances (connectivity)|Yes|Kernel bandwidth $\epsilon$|Eigendecomposition of $n \times n$ matrix |
+| MDS | Distance-based | Pairwise distances (or their ranks) | Yes (classical) | Dissimilarity type, $k$ |Eigendecomposition of $n \times n$ matrix |
+
+# Principal Component Analysis (PCA)
+
+## Theory and mathematics
+
+Let $X$ be an $n \times p$ data matrix whose columns have been centred (and usually scaled). PCA seeks orthogonal
+unit vectors $v_1, \dots, v_k$ that maximise the variance of the projected data. The sample covariance matrix is
+
+$$
+C = \frac{1}{n-1} X^\top X.
+$$
+
+Maximising $v^\top C v$ subject to $\|v\| = 1$ is an eigenvalue problem:
+
+$$
+C v_j = \lambda_j v_j, \qquad \lambda_1 \ge \lambda_2 \ge \dots \ge \lambda_p \ge 0.
+$$
+
+The eigenvectors $v_j$ are the **principal axes** (loadings), and the scores are the projections
+
+$$
+Z = X V_k, \qquad V_k = [v_1, \dots, v_k].
+$$
+
+The proportion of variance explained by the first $k$ components is
+
+$$
+\frac{\lambda_1 + \dots + \lambda_k}{\lambda_1 + \dots + \lambda_p}.
+$$
+
+## Toy example (step by step)
+
+We use four points on a straight line: $(2,1), (3,2), (4,3), (5,4)$.
+
+**Step 1: Centre the data.** The column means are $(3.5, 2.5)$, so the centred points are 
+$(-1.5, -1.5), (-0.5, -0.5), (0.5, 0.5), (1.5, 1.5)$.
+
+**Step 2: Covariance matrix.** Every column has variance $5/3 \approx 1.667$ and the two columns are perfectly
+correlated, so
+
+$$
+C = \begin{pmatrix} 1.667 & 1.667 \\ 1.667 & 1.667 \end{pmatrix}.
+$$
+
+**Step 3: Eigendecomposition.** The eigenvalues are $\lambda_1 = 3.333$ and $\lambda_2 = 0$. PC1 has direction
+$(0.707, 0.707)$ and explains 100% of the variance, because the points lie exactly on a line. The next chunk checks
+this in R.
+
+```{r pca-toy}
+X_toy  <- matrix(c(2, 1, 3, 2, 4, 3, 5, 4), ncol = 2, byrow = TRUE)
+Xc     <- scale(X_toy, center = TRUE, scale = FALSE)
+C_toy  <- crossprod(Xc) / (nrow(Xc) - 1)
+eig_toy <- eigen(C_toy)
+
+print(C_toy)
+print(eig_toy$values)
+print(eig_toy$vectors)
+cat("Variance explained by PC1:",
+    round(100 * eig_toy$values[1] / sum(eig_toy$values), 2), "%\n")
+```
+
+## Real data: iris
+
+We now apply PCA to the standardised iris data. Standardisation is important because the four measurements have
+different units and spreads.
+
+```{r pca-iris}
+pca_fit <- prcomp(X_std, center = FALSE, scale. = FALSE)  # already standardised
+
+var_exp <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+var_tab <- data.frame(Component = paste0("PC", seq_along(var_exp)),
+                      Eigenvalue = round(pca_fit$sdev^2, 3),
+                      Proportion = round(var_exp, 4),
+                      Cumulative = round(cumsum(var_exp), 4))
+var_tab
+
+pca_df <- data.frame(PC1 = pca_fit$x[, 1], PC2 = pca_fit$x[, 2],
+                     Species = species)
+```
+
+```{r pca-plot, eval = has_ggplot}
+ggplot(pca_df, aes(PC1, PC2, colour = Species)) +
+  geom_point(size = 2.2, alpha = 0.85) +
+  stat_ellipse(linewidth = 0.4) +
+  labs(title = "PCA of standardised iris",
+       x = paste0("PC1 (", round(100 * var_exp[1], 1), "%)"),
+       y = paste0("PC2 (", round(100 * var_exp[2], 1), "%)")) +
+  theme_minimal()
+```
+
+```{r pca-loadings}
+round(pca_fit$rotation[, 1:2], 3)
+```
+
+PC1 mainly reflects petal length and petal width, which separate the species well. 
+This is why PCA alone already shows the three groups clearly.
+
+# t-Distributed Stochastic Neighbour Embedding (t-SNE)
+
+## Theory and mathematics
+
+t-SNE converts distances into probabilities in both the high-dimensional and low-dimensional spaces, 
+then matches the two distributions.
+
+**High-dimensional similarities.** For each point $i$, a Gaussian kernel gives the conditional probability that $j$
+is a neighbour of $i$:
+
+$$
+p_{j\mid i} = \frac{\exp\left(-\|x_i - x_j\|^2 / 2\sigma_i^2\right)}{\sum_{k \neq i} \exp\left(-\|x_i - x_k\|^2 /
+2\sigma_i^2\right)}.
+$$
+
+Each bandwidth $\sigma_i$ is chosen so that the **perplexity** matches a target value,
+
+$$
+\text{Perp}(P_i) = 2^{H(P_i)}, \qquad H(P_i) = -\sum_j p_{j\mid i} \log_2 p_{j\mid i}.
+$$
+
+The matrix is then symmetrised:
+
+$$
+p_{ij} = \frac{p_{j\mid i} + p_{i\mid j}}{2n}.
+$$
+
+**Low-dimensional similarities.** Points $y_i$ in the embedding use a Student-t kernel
+with one degree of freedom. Its heavy tails reduce the crowding problem:
+
+$$
+q_{ij} = \frac{(1 + \|y_i - y_j\|^2)^{-1}}{\sum_{k \neq l} (1 + \|y_k - y_l\|^2)^{-1}}.
+$$
+
+**Cost function.** The embedding minimises the Kullback–Leibler divergence:
+
+$$
+C = \mathrm{KL}(P \,\|\, Q) = \sum_{i \neq j} p_{ij} \log \frac{p_{ij}}{q_{ij}}.
+$$
+
+The gradient is
+
+$$
+\frac{\partial C}{\partial y_i} = 4 \sum_j (p_{ij} - q_{ij})(y_i - y_j)(1 + \|y_i - y_j\|^2)^{-1}.
+$$
+
+Attractive forces pull similar points together, and repulsive forces push all other pairs apart.
+Gradient descent is run from a random initialisation, which is why results change between seeds.
+
+## Toy example (step by step)
+
+We use three one-dimensional points $x = 0, 1, 5$ with $\sigma = 1$.
+
+**Step 1: Squared distances.** $d^2_{01} = 1$, $d^2_{15} = 16$, $d^2_{05} = 25$.
+
+**Step 2: Unnormalised affinities** $\exp(-d^2 / 2)$: $0.607$ for pair $(0,1)$, $0.000335$ for $(1,5)$, 
+and $0.0000037$ for $(0,5)$.
+
+**Step 3: Normalise each row and symmetrise.** The code below computes these values exactly, 
+with the perplexity-based bandwidth fixed at $\sigma = 1$ for transparency.
+
+```{r tsne-toy}
+x_toy <- c(0, 1, 5)
+D2_toy <- as.matrix(dist(x_toy))^2
+A_toy  <- exp(-D2_toy / 2)
+diag(A_toy) <- 0
+P_cond <- A_toy / rowSums(A_toy)          # p_{j|i}
+P_sym  <- (P_cond + t(P_cond)) / (2 * length(x_toy))
+round(P_cond, 4)
+round(P_sym, 4)
+```
+
+**Step 4: One gradient step.** Starting from $y = (0, 1, 5)$ in two dimensions with the points placed on a line,
+points 0 and 1 are attracted to each other, while point 5 is pushed away. The code below performs one update with
+learning rate $\eta = 1$.
+
+```{r tsne-toy-step}
+y0 <- matrix(c(0, 1, 5), ncol = 1)
+Dy2 <- as.matrix(dist(y0))^2
+W   <- 1 / (1 + Dy2); diag(W) <- 0
+Q   <- W / sum(W)
+G   <- matrix(0, 3, 1)
+for (i in 1:3) for (j in 1:3) if (i != j) {
+  G[i, ] <- G[i, ] + 4 * (P_sym[i, j] - Q[i, j]) *
+            (y0[i, ] - y0[j, ]) * W[i, j]
+}
+y1 <- y0 - 1 * G
+print(cbind(before = as.vector(y0), gradient = as.vector(G),
+            after = as.vector(y1)))
+```
+
+## Real data: iris
+
+```{r tsne-iris, eval = has_Rtsne}
+library(Rtsne)
+set.seed(42)
+tsne_fit <- Rtsne(X_std, dims = 2, perplexity = 30, max_iter = 1000,
+                  check_duplicates = FALSE, pca = TRUE, verbose = FALSE)
+tsne_df <- data.frame(tSNE1 = tsne_fit$Y[, 1],
+                      tSNE2 = tsne_fit$Y[, 2],
+                      Species = species)
+```
+
+```{r tsne-plot, eval = has_Rtsne && has_ggplot}
+ggplot(tsne_df, aes(tSNE1, tSNE2, colour = Species)) +
+  geom_point(size = 2.2, alpha = 0.85) +
+  labs(title = "t-SNE of standardised iris (perplexity = 30)",
+       subtitle = "Axes have no intrinsic units; only local neighbourhoods are meaningful") +
+  theme_minimal()
+```
+
+Important: distances between well-separated clusters in a t-SNE map should generally not be interpreted
+quantitatively. The method is designed to preserve local neighbourhoods rather than global geometry.
+
+The perplexity controls the effective number of neighbours. Small values emphasise very local structure and can
+fragment clusters, while large values merge them. The next chunk shows how the layout changes across perplexity
+values.
+
+```{r tsne-perplexity, eval = has_Rtsne && has_ggplot}
+
+n <- nrow(X_std)
+
+# Candidate perplexities
+perp_vals <- c(5, 15, 30, 40)
+
+# t-SNE requires perplexity < (n - 1) / 3
+perp_vals <- perp_vals[perp_vals < (n - 1) / 3]
+
+perp_list <- lapply(perp_vals, function(p) {
+
+  set.seed(42)
+
+  fit <- Rtsne(
+    X_std,
+    dims = 2,
+    perplexity = p,
+    max_iter = 1000,
+    check_duplicates = FALSE,
+    pca = TRUE,
+    verbose = FALSE
+  )
+
+  data.frame(
+    x = fit$Y[, 1],
+    y = fit$Y[, 2],
+    Species = species,
+    Perplexity = paste("Perplexity =", p)
+  )
+
+})
+
+perp_df <- do.call(rbind, perp_list)
+
+ggplot(perp_df, aes(x, y, colour = Species)) +
+  geom_point(size = 1.4, alpha = 0.85) +
+  facet_wrap(~ Perplexity, scales = "free") +
+  labs(
+    title = "Effect of perplexity on t-SNE",
+    subtitle = "Higher perplexity uses a larger effective neighbourhood"
+  ) + theme_minimal()
+```
+
+# Uniform Manifold Approximation and Projection (UMAP)
+
+## Theory and mathematics
+
+UMAP builds a weighted graph in high dimensions and then finds a low-dimensional layout whose graph is as similar as
+possible.
+
+**Local scaling.** For each point $i$, let $\rho_i$ be the distance to its nearest neighbour. 
+The bandwidth $\sigma_i$ is chosen so that the neighbour memberships sum to $\log_2 k$, where $k$ is `n_neighbors`:
+
+$$
+\sum_{j \in N_k(i)} \exp\left(-\frac{d_{ij} - \rho_i}{\sigma_i}\right) = \log_2 k.
+$$
+
+**Fuzzy membership.** The directed weight from $i$ to $j$ is
+
+$$
+w_{ij} = \exp\left(-\frac{\max(0,\, d_{ij} - \rho_i)}{\sigma_i}\right).
+$$
+
+**Fuzzy union.** The two directed graphs are merged into one symmetric graph:
+
+$$
+p_{ij} = w_{ij} + w_{ji} - w_{ij} \, w_{ji}.
+$$
+
+**Low-dimensional kernel.** The embedded distances use a smooth curve fitted to `min_dist`:
+
+$$
+q_{ij} = \left(1 + a\, \|y_i - y_j\|^{2b}\right)^{-1},
+$$
+
+where $a$ and $b$ are fitted so that $q$ approximates a step function with a drop at `min_dist`.
+
+**Cross-entropy loss.** UMAP minimises the cross-entropy between the two fuzzy graphs:
+
+$$
+C = \sum_{i \neq j} \Big[ p_{ij} \log\frac{p_{ij}}{q_{ij}} + (1 - p_{ij}) \log\frac{1 - p_{ij}}{1 - q_{ij}} \Big].
+$$
+
+The attractive term keeps neighbours close, and the repulsive term keeps non-neighbours apart. Because the loss
+includes both attractive and repulsive terms, UMAP often preserves more global structure than t-SNE, although
+neither method guarantees preservation of global distances.
+
+
+## Toy example (step by step)
+
+Suppose a point has neighbours at distances $1, 2, 4$, with $k = 3$, so $\rho = 1$. 
+The target is $\sum_j \exp(-(d_j - \rho)/\sigma) = \log_2 3 \approx 1.585$. The code solves for $\sigma$ 
+and computes the memberships.
+
+```{r umap-toy}
+d_nb <- c(1, 2, 4)
+rho  <- min(d_nb)
+target <- log2(length(d_nb))
+f_sigma <- function(s) sum(exp(-(d_nb - rho) / s)) - target
+sigma_hat <- uniroot(f_sigma, interval = c(0.01, 10))$root
+w_nb <- exp(-pmax(0, d_nb - rho) / sigma_hat)
+
+cat("Target log2(k):", round(target, 4), "\n")
+cat("sigma:", round(sigma_hat, 4), "\n")
+cat("Memberships:", round(w_nb, 4), "\n")
+```
+
+The nearest neighbour receives membership 1, and the weights fall off smoothly with distance. 
+Each point gets its own $\sigma_i$, so dense and sparse regions are treated fairly.
+
+## Real data: iris
+
+```{r umap-iris, eval = has_umap}
+library(umap)
+custom_cfg <- umap.defaults
+custom_cfg$n_neighbors <- 15
+custom_cfg$min_dist    <- 0.1
+custom_cfg$random_state <- 42
+
+set.seed(42)
+umap_fit <- umap(X_std, config = custom_cfg)
+umap_df <- data.frame(UMAP1 = umap_fit$layout[, 1],
+                      UMAP2 = umap_fit$layout[, 2],
+                      Species = species)
+```
+
+```{r umap-plot, eval = has_umap && has_ggplot}
+ggplot(umap_df, aes(UMAP1, UMAP2, colour = Species)) +
+  geom_point(size = 2.2, alpha = 0.85) +
+  labs(title = "UMAP of standardised iris (n_neighbors = 15, min_dist = 0.1)") +
+  theme_minimal()
+```
+
+The `min_dist` parameter sets how tightly points may pack in the embedding. 
+Smaller values produce tighter clusters, and larger values spread the points out.
+
+```{r umap-params, eval = has_umap && has_ggplot}
+md_vals <- c(0.01, 0.5)
+md_list <- lapply(md_vals, function(md) {
+  cfg <- custom_cfg
+  cfg$min_dist <- md
+  set.seed(42)
+  f <- umap(X_std, config = cfg)
+  data.frame(x = f$layout[, 1], y = f$layout[, 2], Species = species,
+             Setting = paste("min_dist =", md))
+})
+md_df <- do.call(rbind, md_list)
+
+ggplot(md_df, aes(x, y, colour = Species)) +
+  geom_point(size = 1.4, alpha = 0.85) +
+  facet_wrap(~ Setting, scales = "free") +
+  labs(title = "Effect of min_dist on UMAP") +
+  theme_minimal()
+```
+
+# Diffusion Maps
+
+## Theory and mathematics
+
+Diffusion maps treat the data as a graph and study how a random walk moves across it.
+
+**Gaussian kernel.** Connection strengths between points are
+
+$$
+K_{ij} = \exp\left(-\frac{\|x_i - x_j\|^2}{\epsilon}\right),
+$$
+
+where $\epsilon$ is the kernel bandwidth.
+
+Some authors use
+
+$$
+K_{ij}
+=
+\exp\left(
+-\frac{\|x_i-x_j\|^2}{2\epsilon}
+\right)
+$$
+
+instead. The factor 2 is a convention and does not change the qualitative behaviour of the method.
+
+**Markov matrix.** Let $D$ be the diagonal degree matrix with $D_{ii} = \sum_j K_{ij}$. 
+The one-step transition matrix of the random walk is
+
+$$
+P = D^{-1} K.
+$$
+
+**Spectral decomposition.** The eigenpairs satisfy $P \psi_\ell = \lambda_\ell \psi_\ell$, 
+with $1 = \lambda_0 \ge \lambda_1 \ge \dots$. The trivial eigenvector $\psi_0$ is constant and is dropped.
+
+**Diffusion map.** After $t$ steps of diffusion, the embedding coordinates are
+
+$$
+Y_i(t) = \left(\lambda_1^t \psi_1(i), \; \lambda_2^t \psi_2(i), \; \dots\right).
+$$
+
+Euclidean distance in this space approximates the **diffusion distance**, which measures how easily 
+random walks move between two points. Points in the same dense region are close in diffusion distance
+even if they are far apart in the original space.
+
+To avoid computing the non-symmetric matrix $P$ directly, we use the symmetric conjugate $S = D^{-1/2} K D^{-1/2}$.
+If $S v = \lambda v$, then $\psi = D^{-1/2} v$ is an eigenvector of $P$ with the same eigenvalue.
+
+## Toy example (step by step)
+
+We use four points $0, 1, 2, 3$ on a line with $\epsilon = 1$.
+
+```{r dm-toy}
+dm_embed <- function(X, eps, n_comp = 2, t = 1) {
+  D2 <- as.matrix(dist(X))^2
+  K  <- exp(-D2 / eps)
+  d  <- rowSums(K)
+  S  <- K / sqrt(outer(d, d))
+  e  <- eigen(S, symmetric = TRUE)
+  psi <- e$vectors / sqrt(d)
+  lam <- e$values
+  idx <- 2:(n_comp + 1)                    # drop the trivial first eigenvector
+  list(Y = sweep(psi[, idx, drop = FALSE], 2, lam[idx]^t, "*"),
+       eigenvalues = lam)
+}
+
+dm_toy <- dm_embed(matrix(0:3, ncol = 1), eps = 1, n_comp = 1)
+cat("Leading eigenvalues:", round(dm_toy$eigenvalues, 4), "\n")
+cat("1D diffusion coordinates:", round(dm_toy$Y[, 1], 4), "\n")
+```
+
+The first nontrivial coordinate orders the points from one end of the line to the other, 
+which is the intrinsic one-dimensional structure. Equal spacing gives a symmetric pattern,
+and the sign of each eigenvector is arbitrary.
+
+## Real data: iris
+
+```{r dm-iris}
+D2_iris <- as.matrix(dist(X_std))^2
+eps_iris <- median(D2_iris[upper.tri(D2_iris)])   # median heuristic
+dm_iris <- dm_embed(X_std, eps = eps_iris, n_comp = 2, t = 1)
+cat("Bandwidth epsilon:", round(eps_iris, 4), "\n")
+cat("Leading eigenvalues:", round(dm_iris$eigenvalues[1:4], 4), "\n")
+
+dm_df <- data.frame(DC1 = dm_iris$Y[, 1], DC2 = dm_iris$Y[, 2],
+                    Species = species)
+```
+
+```{r dm-plot, eval = has_ggplot}
+ggplot(dm_df, aes(DC1, DC2, colour = Species)) +
+  geom_point(size = 2.2, alpha = 0.85) +
+  labs(title = "Diffusion map of standardised iris",
+       subtitle = "Median-heuristic bandwidth, t = 1",
+       x = "Diffusion coordinate 1", y = "Diffusion coordinate 2") +
+  theme_minimal()
+```
+
+# Multidimensional Scaling (MDS)
+
+## Theory and mathematics
+
+MDS takes a matrix of dissimilarities $\delta_{ij}$ and finds configuration points whose distances approximate them.
+There are three main variants.
+
+**Classical (Torgerson) MDS.** Let $D^{(2)}$ hold the squared distances,
+$J = I - \frac{1}{n}\mathbf{1}\mathbf{1}^\top$ the centring matrix, and
+
+$$
+B = -\tfrac{1}{2} J D^{(2)} J.
+$$
+
+The coordinates are $X = V_k \Lambda_k^{1/2}$, where $(\Lambda_k, V_k)$ are the top $k$ eigenpairs of $B$. 
+When Euclidean distances are computed from a centred data matrix, classical MDS recovers the same principal
+subspace as PCA, up to rotation, reflection and scaling. In fact, if X is centred and the distances are Euclidean, 
+the double-centred matrix satisfies
+
+$$
+B = XX^\top.
+$$
+
+Therefore the eigendecomposition performed by classical MDS is closely related to the singular
+value decomposition used in PCA.
+
+**Metric MDS.** The configuration $X$ minimises a stress function, usually found iteratively with SMACOF:
+
+$$
+S(X) = \sum_{i<j} \left(d_{ij}(X) - \delta_{ij}\right)^2.
+$$
+
+**Non-metric MDS.** Only the rank order of the dissimilarities matters. An isotonic regression $\hat d_{ij}$ 
+is fitted to the distances, and the Kruskal stress is
+
+$$
+S_K = \sqrt{\frac{\sum_{i<j} (d_{ij} - \hat d_{ij})^2}{\sum_{i<j} d_{ij}^2}}.
+$$
+
+## Toy example: classical MDS (step by step)
+
+We take three cities with pairwise distances $d_{12} = 3$, $d_{13} = 4$, $d_{23} = 5$.
+
+```{r mds-toy}
+D_toy <- matrix(c(0, 3, 4,
+                  3, 0, 5,
+                  4, 5, 0), nrow = 3, byrow = TRUE)
+n_toy <- nrow(D_toy)
+J_toy <- diag(n_toy) - matrix(1, n_toy, n_toy) / n_toy
+B_toy <- -0.5 * J_toy %*% (D_toy^2) %*% J_toy
+e_toy <- eigen(B_toy, symmetric = TRUE)
+
+cat("Top eigenvalues of B:", round(e_toy$values[1:2], 3), "\n")
+cmd_toy <- cmdscale(as.dist(D_toy), k = 2, eig = TRUE)
+print(round(cmd_toy$points, 3))
+print(round(as.matrix(dist(cmd_toy$points)), 3))   # should reproduce D_toy
+```
+
+The two nonzero eigenvalues show that the three points form a plane triangle. 
+The reconstructed distance matrix matches the input, which confirms that the configuration is correct.
+
+## Real data: iris
+
+```{r mds-classical, eval = has_ggplot}
+cmd_fit <- cmdscale(dist(X_std), k = 2, eig = TRUE)
+cmd_df <- data.frame(MDS1 = cmd_fit$points[, 1],
+                     MDS2 = cmd_fit$points[, 2],
+                     Species = species)
+cat("Variance (eigenvalue share) of first 2 axes:",
+    round(100 * sum(cmd_fit$eig[1:2]) / sum(abs(cmd_fit$eig)), 2), "%\n")
+
+ggplot(cmd_df, aes(MDS1, MDS2, colour = Species)) +
+  geom_point(size = 2.2, alpha = 0.85) +
+  labs(title = "Classical MDS of standardised iris (Euclidean distances)") +
+  theme_minimal()
+```
+
+Because the iris distances are Euclidean, this plot matches the PCA plot up to reflection. 
+This is a useful check on the implementation.
+
+## Real data: non-metric MDS
+
+Non-metric MDS needs strictly positive dissimilarities. The iris data has one exact duplicate (rows 102 and 143), 
+so we remove duplicates first.
+
+```{r mds-nonmetric, eval = has_MASS}
+library(MASS)
+keep <- !duplicated(X_std)
+species_nm <- species[keep]
+cat("Rows kept:", sum(keep), "of", nrow(X_std), "\n")
+
+nm_fit <- isoMDS(dist(X_std[keep, ]), k = 2, trace = FALSE)
+cat("Kruskal stress (%):", round(nm_fit$stress, 2), "\n")
+
+nm_df <- data.frame(NM1 = nm_fit$points[, 1],
+                    NM2 = nm_fit$points[, 2],
+                    Species = species_nm)
+```
+
+```{r mds-nonmetric-plot, eval = has_MASS && has_ggplot}
+ggplot(nm_df, aes(NM1, NM2, colour = Species)) +
+  geom_point(size = 2.5) +
+  labs(title = "Non-metric MDS of standardised iris",
+       subtitle = "Duplicate flower removed; only rank order of distances is preserved") +
+  theme_minimal()
+```
+
+# Comparison of the Methods
+
+The side-by-side plot below shows the five embeddings of the same data. The code arranges the layouts in a grid
+so the methods can be compared directly. Because each method uses different axes and scales, 
+the comparison focuses on whether the three species separate, not on the coordinate values.
+
+```{r compare-plots, eval = has_ggplot && has_Rtsne && has_umap && has_MASS}
+# Align rows: the non-metric MDS drops one duplicate, so we keep the same rows
+# for every method by re-running the embeddings on the unique rows.
+Xu  <- X_std[keep, ]
+spu <- species[keep]
+
+pca_u  <- prcomp(Xu, center = FALSE, scale. = FALSE)
+set.seed(42)
+tsne_u <- Rtsne(Xu, dims = 2, perplexity = 30, max_iter = 1000,
+                check_duplicates = FALSE, pca = TRUE, verbose = FALSE)$Y
+set.seed(42)
+umap_u <- umap(Xu, config = custom_cfg)$layout
+D2_u <- as.matrix(dist(Xu))^2
+eps_u <- median(D2_u[upper.tri(D2_u)])
+
+dm_u <- dm_embed(Xu, eps = eps_u, n_comp = 2)$Y
+mds_u  <- cmdscale(dist(Xu), k = 2)
+nm_u   <- isoMDS(dist(Xu), k = 2, trace = FALSE)$points
+
+layouts <- list(
+  PCA = pca_u$x[, 1:2],
+  `t-SNE` = tsne_u,
+  UMAP = umap_u,
+  `Diffusion map` = dm_u,
+  `Classical MDS` = mds_u,
+  `Non-metric MDS` = nm_u
+)
+
+cmp_df <- do.call(rbind, lapply(names(layouts), function(nm) {
+  data.frame(x = layouts[[nm]][, 1], y = layouts[[nm]][, 2],
+             Species = spu, Method = nm)
+}))
+
+ggplot(cmp_df, aes(x, y, colour = Species)) +
+  geom_point(size = 1.1, alpha = 0.85) +
+  facet_wrap(~ Method, scales = "free", ncol = 3) +
+  labs(title = "Five dimensionality reduction methods on standardised iris") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+**Which method to use?** PCA is the right choice when linear structure and interpretability matter.
+t-SNE and UMAP are better for visualizing clusters in complex data, with UMAP being faster and often preserving more global
+structure. Diffusion maps suit data that lies on a curved manifold. MDS is most useful when the input is a
+distance or dissimilarity matrix rather than raw features.
+
+# Practical Comparison and Method Selection
+
+The five methods studied in this report pursue different objectives and therefore produce different embeddings
+even when applied to the same dataset. Understanding what each method preserves is more important than
+understanding the numerical values of the coordinates themselves.
+
+## What does each method preserve?
+
+| Method | Primary objective | Strengths | Limitations |
+|----------|----------|----------|----------|
+| PCA | Preserve maximum variance | Fast, interpretable, deterministic | Assumes linear structure |
+| t-SNE | Preserve local neighbourhoods | Excellent cluster visualisation | Poor preservation of global distances |
+| UMAP | Preserve local structure and some global organisation | Fast, scalable, often reveals clusters clearly | Sensitive to parameter choices |
+| Diffusion Maps | Preserve manifold connectivity | Captures nonlinear geometry and trajectories | Requires kernel bandwidth selection |
+| Classical MDS | Preserve pairwise distances | Works directly with distance matrices | Sensitive to noise in distances |
+| Non-metric MDS | Preserve distance rankings | Useful for ordinal dissimilarities | Stress optimisation can be computationally demanding |
+
+## Linear versus nonlinear methods
+
+PCA is fundamentally different from the other methods because it assumes that the 
+important structure can be represented by linear combinations of the original variables.
+
+When the data lie near a linear subspace,
+
+$$
+X \approx ZV^\top,
+$$
+
+PCA is often sufficient. However, many real datasets lie on nonlinear manifolds. In such cases,
+nonlinear methods such as UMAP, t-SNE and diffusion maps can reveal structures that PCA cannot capture.
+
+For example, points arranged on a curved manifold may appear compressed when projected with PCA,
+whereas diffusion maps may recover the intrinsic geometry of the manifold.
+
+## When should each method be used?
+
+A useful decision framework is:
+
+```text
+Do you have raw numerical features?
+│
+├── Yes
+│    │
+│    ├── Need interpretability?
+│    │       → PCA
+│    │
+│    ├── Need cluster visualisation?
+│    │       → UMAP or t-SNE
+│    │
+│    └── Suspect nonlinear manifold structure?
+│            → Diffusion Maps
+│
+└── No
+     │
+     └── Have only pairwise distances?
+             → MDS
+```
+
+## Relationship between PCA and MDS
+
+An important theoretical result is that classical MDS and PCA are closely related.
+
+If the observations are centred and Euclidean distances are used, then
+
+$$
+B = -\frac12 JD^{(2)}J = XX^\top.
+$$
+
+Consequently, classical MDS recovers the same low-dimensional subspace as PCA, differing only by rotation, 
+reflection, or scaling. This explains why the PCA and classical MDS embeddings of the iris dataset appear almost identical.
+
+## Final remarks
+
+No dimensionality-reduction method is universally superior. The appropriate choice depends on the objective:
+
+- Use **PCA** when interpretability and variance explanation are important.
+- Use **t-SNE** when visualising local cluster structure.
+- Use **UMAP** when both cluster visualisation and scalability matter.
+- Use **Diffusion Maps** when analysing nonlinear manifolds, trajectories, or connectivity.
+- Use **MDS** when the input is naturally expressed as a distance or dissimilarity matrix.
+
+In practice, analysts often apply several methods to the same dataset. Agreement across multiple embeddings 
+increases confidence that the observed structure reflects genuine properties of the data rather than artefacts
+of a particular algorithm.
